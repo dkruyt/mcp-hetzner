@@ -12,6 +12,7 @@ This MCP service provides functions to manage Hetzner Cloud resources:
 - Manage SSH keys for secure server access
 """
 
+import logging
 import os
 import sys
 from typing import Dict, List, Optional, Any, Union
@@ -32,11 +33,22 @@ from mcp.server.fastmcp import FastMCP
 # Load environment variables
 dotenv.load_dotenv()
 
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
 # Check if Hetzner Cloud API token is configured
 HCLOUD_TOKEN = os.environ.get("HCLOUD_TOKEN")
 if not HCLOUD_TOKEN:
-    print("Error: HCLOUD_TOKEN environment variable not set. Please add it to your .env file.")
+    logger.error("HCLOUD_TOKEN environment variable not set. Please add it to your .env file.")
     sys.exit(1)
+
+# Constants
+VOLUME_SIZE_MIN = 10
+VOLUME_SIZE_MAX = 10240
 
 # Create Hetzner Cloud client
 client = Client(token=HCLOUD_TOKEN)
@@ -157,6 +169,77 @@ def firewall_to_dict(firewall: Firewall) -> Dict[str, Any]:
         "created": firewall.created.isoformat() if firewall.created else None,
     }
 
+# Common helper functions for code reuse
+
+def format_action(action) -> Optional[Dict[str, Any]]:
+    """Format an action object to a dictionary."""
+    if not action:
+        return None
+    return {
+        "id": action.id,
+        "status": action.status,
+        "command": action.command,
+        "progress": action.progress,
+        "error": action.error,
+        "started": action.started.isoformat() if action.started else None,
+        "finished": action.finished.isoformat() if action.finished else None,
+    }
+
+def format_actions(actions) -> Optional[List[Dict[str, Any]]]:
+    """Format a list of action objects to dictionaries."""
+    if not actions:
+        return None
+    return [format_action(action) for action in actions]
+
+def get_server_or_error(server_id: int) -> tuple[Optional[Server], Optional[Dict[str, Any]]]:
+    """Get a server by ID or return an error response."""
+    server = client.servers.get_by_id(server_id)
+    if not server:
+        return None, {"error": f"Server with ID {server_id} not found"}
+    return server, None
+
+def get_volume_or_error(volume_id: int) -> tuple[Optional[Volume], Optional[Dict[str, Any]]]:
+    """Get a volume by ID or return an error response."""
+    volume = client.volumes.get_by_id(volume_id)
+    if not volume:
+        return None, {"error": f"Volume with ID {volume_id} not found"}
+    return volume, None
+
+def get_firewall_or_error(firewall_id: int) -> tuple[Optional[Firewall], Optional[Dict[str, Any]]]:
+    """Get a firewall by ID or return an error response."""
+    firewall = client.firewalls.get_by_id(firewall_id)
+    if not firewall:
+        return None, {"error": f"Firewall with ID {firewall_id} not found"}
+    return firewall, None
+
+def get_ssh_key_or_error(ssh_key_id: int) -> tuple[Optional[SSHKey], Optional[Dict[str, Any]]]:
+    """Get an SSH key by ID or return an error response."""
+    ssh_key = client.ssh_keys.get_by_id(ssh_key_id)
+    if not ssh_key:
+        return None, {"error": f"SSH key with ID {ssh_key_id} not found"}
+    return ssh_key, None
+
+def convert_firewall_resources(resources: List[FirewallResourceParam]) -> tuple[Optional[List], Optional[Dict[str, Any]]]:
+    """Convert firewall resource parameters to FirewallResource objects."""
+    result = []
+    for resource_param in resources:
+        if resource_param.type == "server":
+            if not resource_param.server_id:
+                return None, {"error": "Server ID is required when resource type is 'server'"}
+            server, error = get_server_or_error(resource_param.server_id)
+            if error:
+                return None, error
+            resource = FirewallResource(type=resource_param.type, server=server)
+        elif resource_param.type == "label_selector":
+            if not resource_param.label_selector:
+                return None, {"error": "Label selector is required when resource type is 'label_selector'"}
+            label_selector = FirewallResourceLabelSelector(selector=resource_param.label_selector)
+            resource = FirewallResource(type=resource_param.type, label_selector=label_selector)
+        else:
+            return None, {"error": f"Invalid resource type: {resource_param.type}. Must be 'server' or 'label_selector'"}
+        result.append(resource)
+    return result, None
+
 # Create Server Parameters Model
 class CreateServerParams(BaseModel):
     name: str = Field(..., description="Name of the server")
@@ -276,137 +359,104 @@ def list_servers() -> Dict[str, Any]:
 def get_server(params: ServerIdParam) -> Dict[str, Any]:
     """
     Get details about a specific server.
-    
+
     Returns detailed information about a server identified by its ID.
-    
+
     Example:
     - Get server details: {"server_id": 12345}
     """
     try:
-        server = client.servers.get_by_id(params.server_id)
-        if not server:
-            return {"error": f"Server with ID {params.server_id} not found"}
-        
+        server, error = get_server_or_error(params.server_id)
+        if error:
+            return error
+
         return {"server": server_to_dict(server)}
     except Exception as e:
+        logger.exception(f"Failed to get server {params.server_id}")
         return {"error": f"Failed to get server: {str(e)}"}
 
 @mcp.tool()
 def create_server(params: CreateServerParams) -> Dict[str, Any]:
     """
     Create a new server.
-    
+
     Creates a new server with the specified configuration.
-    
+
     Examples:
     - Basic server: {"name": "web-server", "server_type": "cx11", "image": "ubuntu-22.04"}
     - With SSH keys: {"name": "app-server", "server_type": "cx21", "image": "debian-11", "ssh_keys": [123, 456]}
     - Custom location: {"name": "db-server", "server_type": "cx31", "image": "ubuntu-22.04", "location": "fsn1"}
     """
     try:
-        # Get the objects needed for the API call
-        try:
-            # Debug the objects
-            server_types = client.server_types.get_all()
-            images = client.images.get_all()
-            locations = client.locations.get_all()
-            
-            # Print available options for debugging
-            server_type_names = [st.name for st in server_types]
-            image_names = [img.name for img in images]
-            location_names = [loc.name for loc in locations]
-            
-            # Try to get objects by name
-            server_type_obj = client.server_types.get_by_name(params.server_type)
-            image_obj = client.images.get_by_name(params.image)
-            location_obj = client.locations.get_by_name(params.location)
-            
-            # Check if objects were found
-            if server_type_obj is None:
-                return {"error": f"Server type '{params.server_type}' not found. Available types: {server_type_names}"}
-            if image_obj is None:
-                return {"error": f"Image '{params.image}' not found. Available images: {image_names}"}
-            if location_obj is None:
-                return {"error": f"Location '{params.location}' not found. Available locations: {location_names}"}
-            
-            # Handle SSH keys if provided - convert IDs to objects or use names
-            ssh_keys = []
-            if params.ssh_keys:
-                for ssh_key in params.ssh_keys:
-                    # If SSH key is an integer ID, get the object
-                    if isinstance(ssh_key, int):
-                        ssh_key_obj = client.ssh_keys.get_by_id(ssh_key)
-                        if ssh_key_obj:
-                            ssh_keys.append(ssh_key_obj)
-                    # If SSH key is a string name, get the object
-                    elif isinstance(ssh_key, str):
-                        ssh_key_obj = client.ssh_keys.get_by_name(ssh_key)
-                        if ssh_key_obj:
-                            ssh_keys.append(ssh_key_obj)
-            
-            # Create server with objects instead of strings
-            response = client.servers.create(
-                name=params.name,
-                server_type=server_type_obj,
-                image=image_obj,
-                location=location_obj,
-                ssh_keys=ssh_keys
-            )
-        except Exception as e:
-            return {"error": f"Failed to create server: {str(e)}"}
-        
+        # Get server type
+        server_type_obj = client.server_types.get_by_name(params.server_type)
+        if not server_type_obj:
+            server_type_names = [st.name for st in client.server_types.get_all()]
+            return {"error": f"Server type '{params.server_type}' not found. Available types: {server_type_names}"}
+
+        # Get image
+        image_obj = client.images.get_by_name(params.image)
+        if not image_obj:
+            image_names = [img.name for img in client.images.get_all()]
+            return {"error": f"Image '{params.image}' not found. Available images: {image_names}"}
+
+        # Get location
+        location_obj = client.locations.get_by_name(params.location)
+        if not location_obj:
+            location_names = [loc.name for loc in client.locations.get_all()]
+            return {"error": f"Location '{params.location}' not found. Available locations: {location_names}"}
+
+        # Handle SSH keys if provided
+        ssh_keys = []
+        if params.ssh_keys:
+            for ssh_key_id in params.ssh_keys:
+                ssh_key_obj, error = get_ssh_key_or_error(ssh_key_id)
+                if error:
+                    return error
+                ssh_keys.append(ssh_key_obj)
+
+        # Create server
+        response = client.servers.create(
+            name=params.name,
+            server_type=server_type_obj,
+            image=image_obj,
+            location=location_obj,
+            ssh_keys=ssh_keys
+        )
+
         # Extract server and action information
-        server = response.server
-        action = response.action
-        
-        # Don't wait for the action to complete - the method doesn't exist
         return {
-            "server": server_to_dict(server),
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
+            "server": server_to_dict(response.server),
+            "action": format_action(response.action),
             "root_password": response.root_password,  # Only provided when no SSH keys are used
         }
     except Exception as e:
+        logger.exception("Failed to create server")
         return {"error": f"Failed to create server: {str(e)}"}
 
 @mcp.tool()
 def delete_server(params: ServerIdParam) -> Dict[str, Any]:
     """
     Delete a server.
-    
+
     Permanently deletes a server identified by its ID.
-    
+
     Example:
     - Delete server: {"server_id": 12345}
     """
     try:
-        server = client.servers.get_by_id(params.server_id)
-        if not server:
-            return {"error": f"Server with ID {params.server_id} not found"}
-            
+        server, error = get_server_or_error(params.server_id)
+        if error:
+            return error
+
         action = client.servers.delete(server)
-        
-        # Don't wait for the action to complete - the method doesn't exist
+
         return {
             "success": True,
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
+            "action": format_action(action),
         }
     except Exception as e:
+        logger.exception(f"Failed to delete server {params.server_id}")
         return {"error": f"Failed to delete server: {str(e)}"}
 
 @mcp.tool()
@@ -528,100 +578,76 @@ def list_locations() -> Dict[str, Any]:
 def power_on(params: ServerIdParam) -> Dict[str, Any]:
     """
     Power on a server.
-    
+
     Powers on a server that is currently powered off.
-    
+
     Example:
     - Power on server: {"server_id": 12345}
     """
     try:
-        server = client.servers.get_by_id(params.server_id)
-        if not server:
-            return {"error": f"Server with ID {params.server_id} not found"}
-            
+        server, error = get_server_or_error(params.server_id)
+        if error:
+            return error
+
         action = client.servers.power_on(server)
-        
-        # Don't wait for the action to complete - the method doesn't exist
+
         return {
             "success": True,
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
+            "action": format_action(action),
         }
     except Exception as e:
+        logger.exception(f"Failed to power on server {params.server_id}")
         return {"error": f"Failed to power on server: {str(e)}"}
 
 @mcp.tool()
 def power_off(params: ServerIdParam) -> Dict[str, Any]:
     """
     Power off a server.
-    
+
     Powers off a server. Note: This is equivalent to pulling the power plug and may cause data loss.
     Consider using a graceful shutdown if possible.
-    
+
     Example:
     - Power off server: {"server_id": 12345}
     """
     try:
-        server = client.servers.get_by_id(params.server_id)
-        if not server:
-            return {"error": f"Server with ID {params.server_id} not found"}
-            
+        server, error = get_server_or_error(params.server_id)
+        if error:
+            return error
+
         action = client.servers.power_off(server)
-        
-        # Don't wait for the action to complete - the method doesn't exist
+
         return {
             "success": True,
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
+            "action": format_action(action),
         }
     except Exception as e:
+        logger.exception(f"Failed to power off server {params.server_id}")
         return {"error": f"Failed to power off server: {str(e)}"}
 
 @mcp.tool()
 def reboot(params: ServerIdParam) -> Dict[str, Any]:
     """
     Reboot a server.
-    
+
     Performs a soft reboot (graceful shutdown and restart) of the server.
-    
+
     Example:
     - Reboot server: {"server_id": 12345}
     """
     try:
-        server = client.servers.get_by_id(params.server_id)
-        if not server:
-            return {"error": f"Server with ID {params.server_id} not found"}
-            
+        server, error = get_server_or_error(params.server_id)
+        if error:
+            return error
+
         action = client.servers.reboot(server)
-        
-        # Don't wait for the action to complete - the method doesn't exist
+
         return {
             "success": True,
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
+            "action": format_action(action),
         }
     except Exception as e:
+        logger.exception(f"Failed to reboot server {params.server_id}")
         return {"error": f"Failed to reboot server: {str(e)}"}
 
 # Firewall-related MCP tools
@@ -648,19 +674,20 @@ def list_firewalls() -> Dict[str, Any]:
 def get_firewall(params: FirewallIdParam) -> Dict[str, Any]:
     """
     Get details about a specific firewall.
-    
+
     Returns detailed information about a firewall identified by its ID.
-    
+
     Example:
     - Get firewall details: {"firewall_id": 12345}
     """
     try:
-        firewall = client.firewalls.get_by_id(params.firewall_id)
-        if not firewall:
-            return {"error": f"Firewall with ID {params.firewall_id} not found"}
-        
+        firewall, error = get_firewall_or_error(params.firewall_id)
+        if error:
+            return error
+
         return {"firewall": firewall_to_dict(firewall)}
     except Exception as e:
+        logger.exception(f"Failed to get firewall {params.firewall_id}")
         return {"error": f"Failed to get firewall: {str(e)}"}
 
 @mcp.tool()
@@ -694,23 +721,9 @@ def create_firewall(params: CreateFirewallParams) -> Dict[str, Any]:
         # Prepare resources if provided
         resources = None
         if params.resources:
-            resources = []
-            for resource_param in params.resources:
-                if resource_param.type == "server":
-                    if not resource_param.server_id:
-                        return {"error": "Server ID is required when resource type is 'server'"}
-                    server = client.servers.get_by_id(resource_param.server_id)
-                    if not server:
-                        return {"error": f"Server with ID {resource_param.server_id} not found"}
-                    resource = FirewallResource(type=resource_param.type, server=server)
-                elif resource_param.type == "label_selector":
-                    if not resource_param.label_selector:
-                        return {"error": "Label selector is required when resource type is 'label_selector'"}
-                    label_selector = FirewallResourceLabelSelector(selector=resource_param.label_selector)
-                    resource = FirewallResource(type=resource_param.type, label_selector=label_selector)
-                else:
-                    return {"error": f"Invalid resource type: {resource_param.type}. Must be 'server' or 'label_selector'"}
-                resources.append(resource)
+            resources, error = convert_firewall_resources(params.resources)
+            if error:
+                return error
         
         # Create the firewall
         response = client.firewalls.create(
@@ -723,89 +736,81 @@ def create_firewall(params: CreateFirewallParams) -> Dict[str, Any]:
         # Extract firewall and action information
         firewall = response.firewall
         actions = response.actions
-        
+
         # Format the response
         return {
             "firewall": firewall_to_dict(firewall),
-            "actions": [
-                {
-                    "id": action.id,
-                    "status": action.status,
-                    "command": action.command,
-                    "progress": action.progress,
-                    "error": action.error,
-                    "started": action.started.isoformat() if action.started else None,
-                    "finished": action.finished.isoformat() if action.finished else None,
-                }
-                for action in actions
-            ] if actions else None,
+            "actions": format_actions(actions),
         }
     except Exception as e:
+        logger.exception("Failed to create firewall")
         return {"error": f"Failed to create firewall: {str(e)}"}
 
 @mcp.tool()
 def update_firewall(params: UpdateFirewallParams) -> Dict[str, Any]:
     """
     Update a firewall.
-    
+
     Updates the name or labels of an existing firewall.
-    
+
     Example:
     - Update name: {"firewall_id": 12345, "name": "new-name"}
     - Update labels: {"firewall_id": 12345, "labels": {"key": "value"}}
     """
     try:
-        firewall = client.firewalls.get_by_id(params.firewall_id)
-        if not firewall:
-            return {"error": f"Firewall with ID {params.firewall_id} not found"}
-        
+        firewall, error = get_firewall_or_error(params.firewall_id)
+        if error:
+            return error
+
         updated_firewall = client.firewalls.update(
             firewall=firewall,
             name=params.name,
             labels=params.labels
         )
-        
+
         return {"firewall": firewall_to_dict(updated_firewall)}
     except Exception as e:
+        logger.exception(f"Failed to update firewall {params.firewall_id}")
         return {"error": f"Failed to update firewall: {str(e)}"}
 
 @mcp.tool()
 def delete_firewall(params: FirewallIdParam) -> Dict[str, Any]:
     """
     Delete a firewall.
-    
+
     Permanently deletes a firewall identified by its ID.
-    
+
     Example:
     - Delete firewall: {"firewall_id": 12345}
     """
     try:
-        firewall = client.firewalls.get_by_id(params.firewall_id)
-        if not firewall:
-            return {"error": f"Firewall with ID {params.firewall_id} not found"}
-            
+        firewall, error = get_firewall_or_error(params.firewall_id)
+        if error:
+            return error
+
         success = client.firewalls.delete(firewall)
-        
+
         return {"success": success}
     except Exception as e:
+        logger.exception(f"Failed to delete firewall {params.firewall_id}")
         return {"error": f"Failed to delete firewall: {str(e)}"}
 
 @mcp.tool()
 def set_firewall_rules(params: SetFirewallRulesParams) -> Dict[str, Any]:
     """
     Set rules for a firewall.
-    
+
     Sets the rules of a firewall. All existing rules will be overwritten.
     Pass an empty rules array to remove all rules.
-    
+
     Example:
     - Set rules: {"firewall_id": 12345, "rules": [{"direction": "in", "protocol": "tcp", "port": "80", "source_ips": ["0.0.0.0/0"]}]}
     """
     try:
-        firewall = client.firewalls.get_by_id(params.firewall_id)
-        if not firewall:
-            return {"error": f"Firewall with ID {params.firewall_id} not found"}
-        
+        firewall, error = get_firewall_or_error(params.firewall_id)
+        if error:
+            return error
+
         # Convert rule parameters to FirewallRule objects
         rules = []
         for rule_param in params.rules:
@@ -818,141 +823,83 @@ def set_firewall_rules(params: SetFirewallRulesParams) -> Dict[str, Any]:
                 description=rule_param.description
             )
             rules.append(rule)
-        
+
         # Set the rules
         actions = client.firewalls.set_rules(firewall, rules)
-        
+
         # Format the response
         return {
             "success": True,
-            "actions": [
-                {
-                    "id": action.id,
-                    "status": action.status,
-                    "command": action.command,
-                    "progress": action.progress,
-                    "error": action.error,
-                    "started": action.started.isoformat() if action.started else None,
-                    "finished": action.finished.isoformat() if action.finished else None,
-                }
-                for action in actions
-            ] if actions else None,
+            "actions": format_actions(actions),
         }
     except Exception as e:
+        logger.exception(f"Failed to set firewall rules for firewall {params.firewall_id}")
         return {"error": f"Failed to set firewall rules: {str(e)}"}
 
 @mcp.tool()
 def apply_firewall_to_resources(params: FirewallResourcesParams) -> Dict[str, Any]:
     """
     Apply a firewall to resources.
-    
+
     Applies a firewall to multiple resources like servers or server groups by label.
-    
+
     Examples:
     - Apply to server: {"firewall_id": 12345, "resources": [{"type": "server", "server_id": 123}]}
     - Apply by label: {"firewall_id": 12345, "resources": [{"type": "label_selector", "label_selector": "env=prod"}]}
     """
     try:
-        firewall = client.firewalls.get_by_id(params.firewall_id)
-        if not firewall:
-            return {"error": f"Firewall with ID {params.firewall_id} not found"}
-        
+        firewall, error = get_firewall_or_error(params.firewall_id)
+        if error:
+            return error
+
         # Convert resource parameters to FirewallResource objects
-        resources = []
-        for resource_param in params.resources:
-            if resource_param.type == "server":
-                if not resource_param.server_id:
-                    return {"error": "Server ID is required when resource type is 'server'"}
-                server = client.servers.get_by_id(resource_param.server_id)
-                if not server:
-                    return {"error": f"Server with ID {resource_param.server_id} not found"}
-                resource = FirewallResource(type=resource_param.type, server=server)
-            elif resource_param.type == "label_selector":
-                if not resource_param.label_selector:
-                    return {"error": "Label selector is required when resource type is 'label_selector'"}
-                label_selector = FirewallResourceLabelSelector(selector=resource_param.label_selector)
-                resource = FirewallResource(type=resource_param.type, label_selector=label_selector)
-            else:
-                return {"error": f"Invalid resource type: {resource_param.type}. Must be 'server' or 'label_selector'"}
-            resources.append(resource)
-        
+        resources, error = convert_firewall_resources(params.resources)
+        if error:
+            return error
+
         # Apply the firewall to the resources
         actions = client.firewalls.apply_to_resources(firewall, resources)
-        
+
         # Format the response
         return {
             "success": True,
-            "actions": [
-                {
-                    "id": action.id,
-                    "status": action.status,
-                    "command": action.command,
-                    "progress": action.progress,
-                    "error": action.error,
-                    "started": action.started.isoformat() if action.started else None,
-                    "finished": action.finished.isoformat() if action.finished else None,
-                }
-                for action in actions
-            ] if actions else None,
+            "actions": format_actions(actions),
         }
     except Exception as e:
+        logger.exception(f"Failed to apply firewall {params.firewall_id} to resources")
         return {"error": f"Failed to apply firewall to resources: {str(e)}"}
 
 @mcp.tool()
 def remove_firewall_from_resources(params: FirewallResourcesParams) -> Dict[str, Any]:
     """
     Remove a firewall from resources.
-    
+
     Removes a firewall from multiple resources.
-    
+
     Examples:
     - Remove from server: {"firewall_id": 12345, "resources": [{"type": "server", "server_id": 123}]}
     - Remove by label: {"firewall_id": 12345, "resources": [{"type": "label_selector", "label_selector": "env=prod"}]}
     """
     try:
-        firewall = client.firewalls.get_by_id(params.firewall_id)
-        if not firewall:
-            return {"error": f"Firewall with ID {params.firewall_id} not found"}
-        
+        firewall, error = get_firewall_or_error(params.firewall_id)
+        if error:
+            return error
+
         # Convert resource parameters to FirewallResource objects
-        resources = []
-        for resource_param in params.resources:
-            if resource_param.type == "server":
-                if not resource_param.server_id:
-                    return {"error": "Server ID is required when resource type is 'server'"}
-                server = client.servers.get_by_id(resource_param.server_id)
-                if not server:
-                    return {"error": f"Server with ID {resource_param.server_id} not found"}
-                resource = FirewallResource(type=resource_param.type, server=server)
-            elif resource_param.type == "label_selector":
-                if not resource_param.label_selector:
-                    return {"error": "Label selector is required when resource type is 'label_selector'"}
-                label_selector = FirewallResourceLabelSelector(selector=resource_param.label_selector)
-                resource = FirewallResource(type=resource_param.type, label_selector=label_selector)
-            else:
-                return {"error": f"Invalid resource type: {resource_param.type}. Must be 'server' or 'label_selector'"}
-            resources.append(resource)
-        
+        resources, error = convert_firewall_resources(params.resources)
+        if error:
+            return error
+
         # Remove the firewall from the resources
         actions = client.firewalls.remove_from_resources(firewall, resources)
-        
+
         # Format the response
         return {
             "success": True,
-            "actions": [
-                {
-                    "id": action.id,
-                    "status": action.status,
-                    "command": action.command,
-                    "progress": action.progress,
-                    "error": action.error,
-                    "started": action.started.isoformat() if action.started else None,
-                    "finished": action.finished.isoformat() if action.finished else None,
-                }
-                for action in actions
-            ] if actions else None,
+            "actions": format_actions(actions),
         }
     except Exception as e:
+        logger.exception(f"Failed to remove firewall {params.firewall_id} from resources")
         return {"error": f"Failed to remove firewall from resources: {str(e)}"}
 
 # Volume-related MCP tools
@@ -979,19 +926,20 @@ def list_volumes() -> Dict[str, Any]:
 def get_volume(params: VolumeIdParam) -> Dict[str, Any]:
     """
     Get details about a specific volume.
-    
+
     Returns detailed information about a volume identified by its ID.
-    
+
     Example:
     - Get volume details: {"volume_id": 12345}
     """
     try:
-        volume = client.volumes.get_by_id(params.volume_id)
-        if not volume:
-            return {"error": f"Volume with ID {params.volume_id} not found"}
-        
+        volume, error = get_volume_or_error(params.volume_id)
+        if error:
+            return error
+
         return {"volume": volume_to_dict(volume)}
     except Exception as e:
+        logger.exception(f"Failed to get volume {params.volume_id}")
         return {"error": f"Failed to get volume: {str(e)}"}
 
 @mcp.tool()
@@ -1037,164 +985,126 @@ def create_volume(params: CreateVolumeParams) -> Dict[str, Any]:
         volume = response.volume
         action = response.action
         next_actions = response.next_actions
-        
+
         # Format the response
         return {
             "volume": volume_to_dict(volume),
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
-            "next_actions": [
-                {
-                    "id": next_action.id,
-                    "status": next_action.status,
-                    "command": next_action.command,
-                    "progress": next_action.progress,
-                    "error": next_action.error,
-                    "started": next_action.started.isoformat() if next_action.started else None,
-                    "finished": next_action.finished.isoformat() if next_action.finished else None,
-                }
-                for next_action in next_actions
-            ] if next_actions else None,
+            "action": format_action(action),
+            "next_actions": format_actions(next_actions),
         }
     except Exception as e:
+        logger.exception("Failed to create volume")
         return {"error": f"Failed to create volume: {str(e)}"}
 
 @mcp.tool()
 def delete_volume(params: VolumeIdParam) -> Dict[str, Any]:
     """
     Delete a volume.
-    
+
     Permanently deletes a volume identified by its ID.
-    
+
     Example:
     - Delete volume: {"volume_id": 12345}
     """
     try:
-        volume = client.volumes.get_by_id(params.volume_id)
-        if not volume:
-            return {"error": f"Volume with ID {params.volume_id} not found"}
-            
+        volume, error = get_volume_or_error(params.volume_id)
+        if error:
+            return error
+
         success = client.volumes.delete(volume)
-        
+
         return {"success": success}
     except Exception as e:
+        logger.exception(f"Failed to delete volume {params.volume_id}")
         return {"error": f"Failed to delete volume: {str(e)}"}
 
 @mcp.tool()
 def attach_volume(params: AttachVolumeParams) -> Dict[str, Any]:
     """
     Attach a volume to a server.
-    
+
     Attaches a volume to a server and optionally mounts it.
-    
+
     Example:
     - Attach volume: {"volume_id": 12345, "server_id": 67890}
     - Attach and mount: {"volume_id": 12345, "server_id": 67890, "automount": true}
     """
     try:
-        volume = client.volumes.get_by_id(params.volume_id)
-        if not volume:
-            return {"error": f"Volume with ID {params.volume_id} not found"}
-        
-        server = client.servers.get_by_id(params.server_id)
-        if not server:
-            return {"error": f"Server with ID {params.server_id} not found"}
-        
+        volume, error = get_volume_or_error(params.volume_id)
+        if error:
+            return error
+
+        server, error = get_server_or_error(params.server_id)
+        if error:
+            return error
+
         action = client.volumes.attach(volume, server, params.automount)
-        
+
         # Format the response
         return {
             "success": True,
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
+            "action": format_action(action),
         }
     except Exception as e:
+        logger.exception(f"Failed to attach volume {params.volume_id} to server {params.server_id}")
         return {"error": f"Failed to attach volume: {str(e)}"}
 
 @mcp.tool()
 def detach_volume(params: VolumeIdParam) -> Dict[str, Any]:
     """
     Detach a volume from a server.
-    
+
     Detaches a volume from the server it's currently attached to.
-    
+
     Example:
     - Detach volume: {"volume_id": 12345}
     """
     try:
-        volume = client.volumes.get_by_id(params.volume_id)
-        if not volume:
-            return {"error": f"Volume with ID {params.volume_id} not found"}
-        
+        volume, error = get_volume_or_error(params.volume_id)
+        if error:
+            return error
+
         if not volume.server:
             return {"error": f"Volume with ID {params.volume_id} is not attached to any server"}
-        
+
         action = client.volumes.detach(volume)
-        
+
         # Format the response
         return {
             "success": True,
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
+            "action": format_action(action),
         }
     except Exception as e:
+        logger.exception(f"Failed to detach volume {params.volume_id}")
         return {"error": f"Failed to detach volume: {str(e)}"}
 
 @mcp.tool()
 def resize_volume(params: ResizeVolumeParams) -> Dict[str, Any]:
     """
     Resize a volume.
-    
+
     Increases the size of a volume (size can only be increased, not decreased).
-    
+
     Example:
     - Resize volume: {"volume_id": 12345, "size": 100}
     """
     try:
-        volume = client.volumes.get_by_id(params.volume_id)
-        if not volume:
-            return {"error": f"Volume with ID {params.volume_id} not found"}
-        
+        volume, error = get_volume_or_error(params.volume_id)
+        if error:
+            return error
+
         if params.size <= volume.size:
             return {"error": f"New size ({params.size} GB) must be greater than current size ({volume.size} GB)"}
-        
+
         action = client.volumes.resize(volume, params.size)
-        
+
         # Format the response
         return {
             "success": True,
-            "action": {
-                "id": action.id,
-                "status": action.status,
-                "command": action.command,
-                "progress": action.progress,
-                "error": action.error,
-                "started": action.started.isoformat() if action.started else None,
-                "finished": action.finished.isoformat() if action.finished else None,
-            } if action else None,
+            "action": format_action(action),
         }
     except Exception as e:
+        logger.exception(f"Failed to resize volume {params.volume_id}")
         return {"error": f"Failed to resize volume: {str(e)}"}
 
 # SSH Key-related MCP tools
@@ -1221,19 +1131,20 @@ def list_ssh_keys() -> Dict[str, Any]:
 def get_ssh_key(params: SSHKeyIdParam) -> Dict[str, Any]:
     """
     Get details about a specific SSH key.
-    
+
     Returns detailed information about an SSH key identified by its ID.
-    
+
     Example:
     - Get SSH key details: {"ssh_key_id": 12345}
     """
     try:
-        ssh_key = client.ssh_keys.get_by_id(params.ssh_key_id)
-        if not ssh_key:
-            return {"error": f"SSH key with ID {params.ssh_key_id} not found"}
-        
+        ssh_key, error = get_ssh_key_or_error(params.ssh_key_id)
+        if error:
+            return error
+
         return {"ssh_key": ssh_key_to_dict(ssh_key)}
     except Exception as e:
+        logger.exception(f"Failed to get SSH key {params.ssh_key_id}")
         return {"error": f"Failed to get SSH key: {str(e)}"}
 
 @mcp.tool()
@@ -1262,52 +1173,54 @@ def create_ssh_key(params: CreateSSHKeyParams) -> Dict[str, Any]:
 def update_ssh_key(params: UpdateSSHKeyParams) -> Dict[str, Any]:
     """
     Update an SSH key.
-    
+
     Updates the name or labels of an existing SSH key.
-    
+
     Example:
     - Update name: {"ssh_key_id": 12345, "name": "new-key-name"}
     - Update labels: {"ssh_key_id": 12345, "name": "existing-name", "labels": {"environment": "staging"}}
     """
     try:
-        ssh_key = client.ssh_keys.get_by_id(params.ssh_key_id)
-        if not ssh_key:
-            return {"error": f"SSH key with ID {params.ssh_key_id} not found"}
-        
+        ssh_key, error = get_ssh_key_or_error(params.ssh_key_id)
+        if error:
+            return error
+
         updated_ssh_key = client.ssh_keys.update(
             ssh_key=ssh_key,
             name=params.name,
             labels=params.labels
         )
-        
+
         return {"ssh_key": ssh_key_to_dict(updated_ssh_key)}
     except Exception as e:
+        logger.exception(f"Failed to update SSH key {params.ssh_key_id}")
         return {"error": f"Failed to update SSH key: {str(e)}"}
 
 @mcp.tool()
 def delete_ssh_key(params: SSHKeyIdParam) -> Dict[str, Any]:
     """
     Delete an SSH key.
-    
+
     Permanently deletes an SSH key identified by its ID.
-    
+
     Example:
     - Delete SSH key: {"ssh_key_id": 12345}
     """
     try:
-        ssh_key = client.ssh_keys.get_by_id(params.ssh_key_id)
-        if not ssh_key:
-            return {"error": f"SSH key with ID {params.ssh_key_id} not found"}
-            
+        ssh_key, error = get_ssh_key_or_error(params.ssh_key_id)
+        if error:
+            return error
+
         success = client.ssh_keys.delete(ssh_key)
-        
+
         return {"success": success}
     except Exception as e:
+        logger.exception(f"Failed to delete SSH key {params.ssh_key_id}")
         return {"error": f"Failed to delete SSH key: {str(e)}"}
 
 def start_server(transport="stdio", port=None):
     """Start the MCP server.
-    
+
     Args:
         transport: The transport to use (stdio or sse)
         port: Optional port override
@@ -1317,11 +1230,11 @@ def start_server(transport="stdio", port=None):
         port = int(os.environ.get("MCP_PORT", 8080))
     else:
         port = int(port)
-        
+
     # Update the server port if it was specified
     mcp.port = port
-    
-    print(f"Starting Hetzner Cloud MCP server on {host}:{port} using {transport} transport")
+
+    logger.info(f"Starting Hetzner Cloud MCP server on {host}:{port} using {transport} transport")
     # Run the server - this is a synchronous function that will block until the server stops
     mcp.run(transport=transport)
 
